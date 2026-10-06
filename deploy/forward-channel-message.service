@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram channel -> group forwarder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/forward-channel-message
+EnvironmentFile=/opt/forward-channel-message/.env
+ExecStart=/usr/bin/node src/bot.ts
+Restart=always
+RestartSec=5
+# data/ is created by ExecStartPre so the SQLite file has a home
+ExecStartPre=/usr/bin/mkdir -p /opt/forward-channel-message/data
+
+[Install]
+WantedBy=multi-user.target

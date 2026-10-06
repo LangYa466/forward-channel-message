@@ -1,16 +1,15 @@
 {
   "name": "forward-channel-message",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "Forward Telegram channel posts to a private group via webhook on Vercel",
+  "description": "Copy Telegram channel posts (albums and edits included) to a private group via long polling",
+  "engines": { "node": ">=22.18" },
   "scripts": {
-    "set-webhook": "tsx scripts/set-webhook.ts",
-    "webhook-info": "tsx scripts/webhook-info.ts"
+    "start": "node src/bot.ts",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@vercel/node": "^5.1.13",
-    "tsx": "^4.19.2",
-    "typescript": "^5.7.3",
-    "@types/node": "^22.10.7"
+    "@types/node": "^22.10.7",
+    "typescript": "^5.7.3"
   }
 }
