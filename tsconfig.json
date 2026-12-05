@@ -1,15 +1,13 @@
 {
   "compilerOptions": {
-    "target": "ES2023",
-    "module": "nodenext",
-    "moduleResolution": "nodenext",
-    "lib": ["ES2023"],
+    "target": "ES2024",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2024"],
     "strict": true,
     "skipLibCheck": true,
-    "erasableSyntaxOnly": true,
-    "allowImportingTsExtensions": true,
     "noEmit": true,
-    "types": ["node"]
+    "types": ["./worker-configuration.d.ts"]
   },
-  "include": ["src"]
+  "include": ["src", "worker-configuration.d.ts"]
 }

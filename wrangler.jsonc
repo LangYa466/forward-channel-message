@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "forward-channel-message",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "kv_namespaces": [{ "binding": "FORWARDS", "id": "8efc8776b47b4fb189606ab812e46c34" }],
+  "durable_objects": {
+    "bindings": [{ "name": "ALBUMS", "class_name": "AlbumBuffer" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AlbumBuffer"] }]
+  // Secrets (wrangler secret put): BOT_TOKEN, TARGET_CHAT_ID, WEBHOOK_SECRET, optional SOURCE_CHAT_ID
+}
