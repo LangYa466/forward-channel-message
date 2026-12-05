@@ -20,3 +20,7 @@ npm run set-webhook -- https://forward-channel-message.<your-subdomain>.workers.
 ```
 
 The bot must be an admin of the source channel and able to post in the target group.
+
+## License
+
+MIT
