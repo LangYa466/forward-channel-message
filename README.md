@@ -1,44 +1,47 @@
 # forward-channel-message
 
-把 Telegram 頻道的貼文轉發到私人群組。執行在 Cloudflare Worker 上（webhook），對應資料存在 Workers KV。
+Forward Telegram channel posts to a private group with a Cloudflare Worker. Albums stay one album, edits are synced, and the "Forwarded from" source stays visible.
 
-- **保留來源**：用 `forwardMessages` 做真正的轉發，群組裡會顯示「轉發自 頻道名」。
-- **相簿合併**：同一個 `media_group_id` 的項目先放進 Durable Object（每個相簿一個），
-  1.5 秒內沒有新項目就一起轉發，維持成一個相簿。KV 沒有原子操作，無法安全地協調並發的相簿項目，所以這部分用 Durable Object。
-- **支援編輯**：Telegram 不允許 bot 編輯轉發出來的訊息，所以頻道貼文被編輯時，
-  Worker 會刪除先前的轉發（相簿則整組刪除），再重新轉發編輯後的版本，新轉發會出現在群組最底部。
+## Features
+
+- **Real forwards**: uses `forwardMessages`, so the group shows "Forwarded from &lt;channel&gt;".
+- **Albums stay together**: items sharing a `media_group_id` are buffered in a Durable Object (one per album) and forwarded together once no new item arrives for 1.5 s.
+- **Edits are synced**: bots cannot edit forwarded messages, so when a channel post is edited the Worker deletes the earlier forward (the whole album, if any) and forwards the updated version. The new forward appears at the bottom of the group.
+- **Serverless**: a webhook-driven Worker with no server to run. The source-to-target message mapping lives in Workers KV.
 
 ```
-頻道發文 → Telegram webhook → Worker ─┬─ 單則：forwardMessages → KV 記錄對應
-                                      ├─ 相簿：AlbumBuffer DO → 1.5s 後 forwardMessages → KV
-                                      └─ 編輯：讀 KV → deleteMessages → forwardMessages
+channel post → Telegram webhook → Worker ─┬─ single: forwardMessages → mapping in KV
+                                          ├─ album:  AlbumBuffer DO → 1.5 s → forwardMessages → KV
+                                          └─ edit:   read KV → deleteMessages → forwardMessages
 ```
 
-## 部署
+KV has no atomic operations, so it cannot safely coordinate album items that Telegram delivers concurrently. A Durable Object serializes them instead.
+
+## Deploy
 
 ```bash
 npm install
-npx wrangler kv namespace create FORWARDS   # 把 id 填進 wrangler.jsonc
+npx wrangler kv namespace create FORWARDS   # put the id into wrangler.jsonc
 npm run deploy
-cp .env.example .env                        # 填入 BOT_TOKEN / TARGET_CHAT_ID / WEBHOOK_SECRET
-npx wrangler secret put BOT_TOKEN           # TARGET_CHAT_ID、WEBHOOK_SECRET（選填 SOURCE_CHAT_ID）同樣設定
-npm run set-webhook -- https://forward-channel-message.<你的子網域>.workers.dev
+cp .env.example .env                        # fill in BOT_TOKEN / TARGET_CHAT_ID / WEBHOOK_SECRET
+npx wrangler secret put BOT_TOKEN           # repeat for TARGET_CHAT_ID, WEBHOOK_SECRET (and optional SOURCE_CHAT_ID)
+npm run set-webhook -- https://forward-channel-message.<your-subdomain>.workers.dev
 ```
 
-`.env` 只在本機使用，已被 git 忽略，不要 commit。
+`.env` is only used locally and is git-ignored. Never commit it.
 
-| Secret | 說明 |
+| Secret | Description |
 | --- | --- |
-| `BOT_TOKEN` | @BotFather 取得的 bot token |
-| `TARGET_CHAT_ID` | 目標群組 chat id（supergroup 通常是 `-100` 開頭） |
-| `WEBHOOK_SECRET` | 隨機字串，Worker 用它驗證請求確實來自 Telegram |
-| `SOURCE_CHAT_ID` | 選填，只處理指定頻道 |
+| `BOT_TOKEN` | Bot token from [@BotFather](https://t.me/BotFather) |
+| `TARGET_CHAT_ID` | Target group chat id (supergroups usually start with `-100`) |
+| `WEBHOOK_SECRET` | Random string the Worker uses to verify requests come from Telegram |
+| `SOURCE_CHAT_ID` | Optional: only handle posts from this channel |
 
-看日誌：`npx wrangler tail`
+Logs: `npx wrangler tail`
 
-## 前置條件與限制
+## Requirements and limits
 
-- bot 必須是來源頻道的**管理員**，且在目標群組可發言、可刪除自己的訊息
-- 只有部署後轉發的貼文才有對應紀錄，更早的貼文被編輯時會略過
-- 來源頻道若開了「限制保存內容」，forward 會失敗
-- Workers 免費方案的 KV 每天上限 1,000 次寫入；每則轉發寫 1 次，相簿多寫 1 次
+- The bot must be an **admin** of the source channel, and a member of the target group that can post and delete its own messages.
+- Only posts forwarded after deployment have a mapping. Edits to older posts are skipped.
+- Forwarding fails if the source channel has "Restrict saving content" enabled.
+- On the Workers Free plan, KV allows 1,000 writes per day. Each forwarded message costs one write, plus one per album.
