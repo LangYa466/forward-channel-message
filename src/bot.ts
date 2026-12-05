@@ -1,6 +1,7 @@
-// Long-polling Telegram bot: copies channel posts to a target chat.
-// - Albums (media_group_id) are buffered and sent as ONE album via copyMessages.
-// - Edits of a channel post edit the previously copied message (mapping in SQLite).
+// Long-polling Telegram bot: forwards channel posts to a target chat (source stays visible).
+// - Albums (media_group_id) are buffered and forwarded together so they stay ONE album.
+// - Bots cannot edit forwarded messages, so an edited post deletes the earlier forward
+//   (the whole album, if any) and forwards the current version again.
 // Runs on Node >= 22.18 (native TS type stripping + node:sqlite), no dependencies.
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,48 +11,27 @@ const ALBUM_DEBOUNCE_MS = 1500;
 const POLL_TIMEOUT_S = 50;
 const RETRY_DELAY_MS = 5000;
 
-interface MessageEntity {
-  type: string;
-  offset: number;
-  length: number;
-  [key: string]: unknown;
-}
-interface FileRef {
-  file_id: string;
-  file_unique_id: string;
-}
 interface Message {
   message_id: number;
   chat: { id: number };
   media_group_id?: string;
-  text?: string;
-  entities?: MessageEntity[];
-  caption?: string;
-  caption_entities?: MessageEntity[];
-  photo?: FileRef[];
-  video?: FileRef;
-  animation?: FileRef;
-  audio?: FileRef;
-  document?: FileRef;
 }
 interface Update {
   update_id: number;
   channel_post?: Message;
   edited_channel_post?: Message;
 }
-interface Media {
-  type: "photo" | "video" | "animation" | "audio" | "document";
-  file_id: string;
-  file_unique_id: string;
+interface MappingRow {
+  source_message_id: number;
+  target_chat_id: string;
+  target_message_id: number;
 }
 
 class TgError extends Error {
   code: number;
-  retryAfter: number | undefined;
-  constructor(message: string, code: number, retryAfter?: number) {
+  constructor(message: string, code: number) {
     super(message);
     this.code = code;
-    this.retryAfter = retryAfter;
   }
 }
 
@@ -77,23 +57,24 @@ const DB_PATH = process.env.DB_PATH ?? "data/messages.db";
 
 const db = new DatabaseSync(DB_PATH);
 db.exec(`
-  CREATE TABLE IF NOT EXISTS message_map (
+  CREATE TABLE IF NOT EXISTS forwarded (
     source_chat_id    INTEGER NOT NULL,
     source_message_id INTEGER NOT NULL,
     target_chat_id    TEXT    NOT NULL,
     target_message_id INTEGER NOT NULL,
-    file_unique_id    TEXT,
+    media_group_id    TEXT,
     PRIMARY KEY (source_chat_id, source_message_id)
-  )
+  );
+  CREATE INDEX IF NOT EXISTS forwarded_group ON forwarded (source_chat_id, media_group_id);
 `);
 const getMapping = db.prepare(
-  "SELECT target_chat_id, target_message_id, file_unique_id FROM message_map WHERE source_chat_id = ? AND source_message_id = ?",
+  "SELECT source_message_id, target_chat_id, target_message_id FROM forwarded WHERE source_chat_id = ? AND source_message_id = ?",
+);
+const getGroupMappings = db.prepare(
+  "SELECT source_message_id, target_chat_id, target_message_id FROM forwarded WHERE source_chat_id = ? AND media_group_id = ? ORDER BY source_message_id",
 );
 const putMapping = db.prepare(
-  "INSERT OR REPLACE INTO message_map (source_chat_id, source_message_id, target_chat_id, target_message_id, file_unique_id) VALUES (?, ?, ?, ?, ?)",
-);
-const setFileId = db.prepare(
-  "UPDATE message_map SET file_unique_id = ? WHERE source_chat_id = ? AND source_message_id = ?",
+  "INSERT OR REPLACE INTO forwarded (source_chat_id, source_message_id, target_chat_id, target_message_id, media_group_id) VALUES (?, ?, ?, ?, ?)",
 );
 
 async function tg<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -116,91 +97,56 @@ async function tg<T>(method: string, params: Record<string, unknown> = {}): Prom
       await sleep((retryAfter + 1) * 1000);
       continue;
     }
-    throw new TgError(data.description ?? "unknown error", data.error_code ?? 0, retryAfter);
+    throw new TgError(data.description ?? "unknown error", data.error_code ?? 0);
   }
 }
 
-function extractMedia(m: Message): Media | undefined {
-  if (m.photo?.length) {
-    const p = m.photo[m.photo.length - 1];
-    return { type: "photo", file_id: p.file_id, file_unique_id: p.file_unique_id };
+// Posts must be ordered by message_id; forwardMessages keeps that order and album grouping.
+async function forwardPosts(chatId: number, posts: Message[]): Promise<void> {
+  const res = await tg<{ message_id: number }[]>("forwardMessages", {
+    chat_id: TARGET_CHAT_ID,
+    from_chat_id: chatId,
+    message_ids: posts.map((p) => p.message_id),
+  });
+  if (res.length !== posts.length) {
+    // Telegram skips messages it cannot forward; positional mapping would be wrong.
+    console.error(`forwardMessages returned ${res.length}/${posts.length} messages; mapping not stored`);
+    return;
   }
-  // animation before document: animations also carry a `document` field
-  for (const type of ["video", "animation", "audio", "document"] as const) {
-    const f = m[type];
-    if (f) return { type, file_id: f.file_id, file_unique_id: f.file_unique_id };
-  }
-  return undefined;
-}
-
-function remember(post: Message, targetMessageId: number): void {
-  putMapping.run(
-    post.chat.id,
-    post.message_id,
-    TARGET_CHAT_ID,
-    targetMessageId,
-    extractMedia(post)?.file_unique_id ?? null,
+  posts.forEach((p, i) =>
+    putMapping.run(chatId, p.message_id, TARGET_CHAT_ID, res[i].message_id, p.media_group_id ?? null),
   );
 }
 
-async function sendSingle(post: Message): Promise<void> {
-  if (getMapping.get(post.chat.id, post.message_id)) return; // redelivered update
-  const res = await tg<{ message_id: number }>("copyMessage", {
-    chat_id: TARGET_CHAT_ID,
-    from_chat_id: post.chat.id,
-    message_id: post.message_id,
-  });
-  remember(post, res.message_id);
-}
-
-async function sendAlbum(posts: Message[]): Promise<void> {
+async function sendPosts(posts: Message[]): Promise<void> {
   const fresh = posts
-    .filter((p) => !getMapping.get(p.chat.id, p.message_id))
+    .filter((p) => !getMapping.get(p.chat.id, p.message_id)) // skip redelivered updates
     .sort((a, b) => a.message_id - b.message_id);
-  if (fresh.length === 0) return;
-  const res = await tg<{ message_id: number }[]>("copyMessages", {
-    chat_id: TARGET_CHAT_ID,
-    from_chat_id: fresh[0].chat.id,
-    message_ids: fresh.map((p) => p.message_id),
-  });
-  if (res.length !== fresh.length) {
-    // Telegram skips uncopyable messages; positional mapping would be wrong.
-    console.error(`copyMessages returned ${res.length}/${fresh.length} messages; edit mapping not stored`);
-    return;
-  }
-  fresh.forEach((p, i) => remember(p, res[i].message_id));
+  if (fresh.length > 0) await forwardPosts(fresh[0].chat.id, fresh);
 }
 
 async function applyEdit(post: Message): Promise<void> {
-  const row = getMapping.get(post.chat.id, post.message_id) as
-    | { target_chat_id: string; target_message_id: number; file_unique_id: string | null }
-    | undefined;
-  if (!row) {
+  const own = getMapping.get(post.chat.id, post.message_id) as MappingRow | undefined;
+  if (!own) {
     console.warn(`edit for unknown message ${post.chat.id}/${post.message_id}; skipped (not forwarded by this bot)`);
     return;
   }
-  const target = { chat_id: row.target_chat_id, message_id: row.target_message_id };
+  const rows = post.media_group_id
+    ? (getGroupMappings.all(post.chat.id, post.media_group_id) as unknown as MappingRow[])
+    : [own];
   try {
-    if (post.text !== undefined) {
-      await tg("editMessageText", { ...target, text: post.text, entities: post.entities ?? [] });
-      return;
-    }
-    const media = extractMedia(post);
-    if (!media) return; // poll/sticker/etc: nothing editable
-    const caption = { caption: post.caption ?? "", caption_entities: post.caption_entities ?? [] };
-    if (media.file_unique_id !== row.file_unique_id) {
-      await tg("editMessageMedia", {
-        ...target,
-        media: { type: media.type, media: media.file_id, ...caption },
-      });
-      setFileId.run(media.file_unique_id, post.chat.id, post.message_id);
-    } else {
-      await tg("editMessageCaption", { ...target, ...caption });
-    }
+    await tg("deleteMessages", {
+      chat_id: own.target_chat_id,
+      message_ids: rows.map((r) => r.target_message_id),
+    });
   } catch (err) {
-    if (err instanceof TgError && err.message.includes("message is not modified")) return;
-    throw err;
+    // already deleted by hand, or older than 48h: still re-forward the new version
+    console.warn("deleting old forward failed:", err);
   }
+  await forwardPosts(
+    post.chat.id,
+    rows.map((r) => ({ message_id: r.source_message_id, chat: post.chat, media_group_id: post.media_group_id })),
+  );
 }
 
 const albums = new Map<string, { posts: Message[]; timer: NodeJS.Timeout }>();
@@ -211,7 +157,7 @@ async function flushAlbum(key: string): Promise<void> {
   clearTimeout(entry.timer);
   albums.delete(key);
   try {
-    await sendAlbum(entry.posts);
+    await sendPosts(entry.posts);
   } catch (err) {
     console.error("album send failed:", err);
   }
@@ -237,7 +183,7 @@ async function handle(update: Update): Promise<void> {
   const edited = update.edited_channel_post;
   if (post && (!SOURCE_CHAT_ID || String(post.chat.id) === SOURCE_CHAT_ID)) {
     if (post.media_group_id) enqueueAlbum(post);
-    else await sendSingle(post);
+    else await sendPosts([post]);
   } else if (edited && (!SOURCE_CHAT_ID || String(edited.chat.id) === SOURCE_CHAT_ID)) {
     await applyEdit(edited);
   }
@@ -252,7 +198,7 @@ process.on("SIGTERM", () => void shutdown());
 process.on("SIGINT", () => void shutdown());
 
 async function main(): Promise<void> {
-  // getUpdates conflicts with a registered webhook (e.g. the old Vercel one).
+  // getUpdates conflicts with a registered webhook.
   await tg("deleteWebhook");
   console.log(`polling; target=${TARGET_CHAT_ID} source=${SOURCE_CHAT_ID ?? "any"}`);
   let offset = 0;

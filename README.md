@@ -1,11 +1,13 @@
 # forward-channel-message
 
-把 Telegram 頻道的貼文複製到私人群組。用 long polling 常駐執行，以 systemd 管理。
+把 Telegram 頻道的貼文轉發到私人群組。用 long polling 常駐執行，以 systemd 管理。
 
-- **相簿合併**：同一個 `media_group_id` 的多媒體會緩衝 1.5 秒後，用 `copyMessages` 以一個相簿送出。
-- **支援編輯**：頻道貼文被編輯時，會編輯 bot 先前複製的那則訊息（文字、說明、換媒體），不會重發。
-  來源訊息與目標訊息的對應存在本地 SQLite（`data/messages.db`）。
-- 使用 `copyMessage(s)` 而非 `forwardMessage`，因為轉發出來的訊息 bot 無法編輯。
+- **保留來源**：用 `forwardMessages` 做真正的轉發，群組裡會顯示「轉發自 頻道名」。
+- **相簿合併**：同一個 `media_group_id` 的多媒體會緩衝 1.5 秒後一起轉發，維持成一個相簿。
+- **支援編輯**：Telegram 不允許 bot 編輯轉發出來的訊息，所以頻道貼文被編輯時，
+  bot 會刪除先前的轉發（相簿則整組刪除），再重新轉發編輯後的版本。
+  新的轉發會出現在群組最底部，而不是原位置。
+  來源與目標訊息的對應存在本地 SQLite（`data/messages.db`）。
 
 ## 環境變數（`.env`）
 
@@ -32,10 +34,11 @@ journalctl -u forward-channel-message -f
 
 更新：`git pull && systemctl restart forward-channel-message`
 
-啟動時會呼叫 `deleteWebhook`（long polling 與 webhook 互斥），舊的 Vercel webhook 因此失效。
+啟動時會呼叫 `deleteWebhook`（long polling 與 webhook 互斥）。
 
 ## 前置條件
 
 - bot 必須是來源頻道的**管理員**
-- bot 必須在目標群組且可發言
+- bot 必須在目標群組且可發言、可刪除自己的訊息
 - 只有 bot 部署後才收到的貼文才有對應紀錄，更早的貼文被編輯時會略過
+- 目標群組若開了「禁止轉發 / 保護內容」（來源頻道），forward 會失敗
